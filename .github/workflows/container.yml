@@ -7,7 +7,7 @@ on:
     types:
       - completed
     branches:
-      - master
+      - main
   push:
     tags:
       - v*
@@ -21,7 +21,7 @@ jobs:
     # workflow_run fires on any completion: only build images from passing
     # builds of pushes to this repository. The branches filter above matches a
     # pull request's head branch name, so without the event and repository
-    # checks a fork's pull request from a branch named master would have its
+    # checks a fork's pull request from a branch named main would have its
     # code built here, with packages: write, and pushed as :latest.
     if: >-
       github.event_name == 'push' ||
