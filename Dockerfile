@@ -15,7 +15,7 @@ RUN go run mage.go releaseBin "${TARGETOS}-${TARGETARCH}" \
     && mkdir /out \
     && cp bin/*_"${TARGETOS}-${TARGETARCH}"/* /out/
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 
 COPY --from=build /out/ /app/
 COPY finite-resource-proportional-vertical-autoscaler.yml /app/finite-resource-proportional-vertical-autoscaler.yml
