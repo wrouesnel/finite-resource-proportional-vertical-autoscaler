@@ -22,8 +22,24 @@ and keep code under `cmd/` to an absolute minimum. Replace `-` with `_` in the b
 get the package name, e.g. `cmd/foo-bar` is implemented by `pkg/entrypoints/foo_bar`. Each new
 binary also needs an entry in `.gitignore` for the symlink `go run mage.go binary` creates.
 
-Test entrypoints by calling `Entrypoint(ctx, args)` directly, as in
-`pkg/entrypoints/application_sample/entrypoint_test.go`.
+Write tests with [go-check](https://gopkg.in/check.v1) (`gopkg.in/check.v1`, dot-imported),
+following `pkg/entrypoints/application_sample`:
+
+* Each package's tests hook go-check into `go test` exactly once, with
+  `func Test(t *testing.T) { TestingT(t) }` (as in `suite_test.go`). Suites are structs
+  registered with `var _ = Suite(&FooSuite{})`, and their tests are `TestX(c *C)` methods
+  that use `c.Check`/`c.Assert` and `Commentf`.
+* Test entrypoints end to end by calling `Entrypoint(ctx, args)` directly, with standard
+  streams captured through `ctxstdio`, as in `entrypoint_test.go`. Use `c.MkDir()` for
+  files, and restore anything global (environment variables, the working directory) in
+  `TearDownTest`.
+* Test unexported code from `_internal_test.go` files in the package itself, as in
+  `config_internal_test.go`. Give tests an in-memory afero filesystem where the code takes
+  a `pathlib.Path`.
+* Keep a test that loads the shipped configuration file, so it can't drift from the
+  configuration struct.
+* The sample command returns at once, so signal handling isn't tested there. An
+  application whose command runs until stopped should test that a signal stops it.
 
 ## Build commands
 

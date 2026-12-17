@@ -3,9 +3,13 @@ package frpva_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,8 +42,7 @@ type cluster struct {
 }
 
 // startCluster starts envtest and runs the operator through its entrypoint, with the webhook using
-// the certificates envtest provides. It is skipped if the envtest binaries are not available
-// (go run mage.go test provides them).
+// the certificates envtest provides.
 func startCluster(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy) *cluster {
 	t.Helper()
 	c, _ := startOperator(t, policy, func(env *envtest.Environment) []string {
@@ -53,18 +56,58 @@ func startCluster(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy) *cl
 	return c
 }
 
+// envtestKubernetesVersion is the version of the kube-apiserver and etcd the integration tests run against.
+const envtestKubernetesVersion = "1.37.x"
+
+//nolint:gochecknoglobals // the control plane binaries are looked up once for all the tests
+var (
+	envtestOnce   sync.Once
+	envtestDir    string
+	envtestErrOut error
+)
+
+// envtestAssets returns the directory holding the envtest control plane binaries: KUBEBUILDER_ASSETS
+// if it is set, else setup-envtest's download into the build's tools directory. The tests which need
+// a control plane are skipped with -short, which doesn't download them.
+func envtestAssets(t *testing.T) string {
+	t.Helper()
+	if assets := os.Getenv("KUBEBUILDER_ASSETS"); assets != "" {
+		return assets
+	}
+	if testing.Short() {
+		t.Skip("needs the envtest control plane, which -short doesn't download")
+	}
+	envtestOnce.Do(func() {
+		binDir, err := filepath.Abs(filepath.Join("..", "..", "..", ".bin", "envtest"))
+		if err != nil {
+			envtestErrOut = err
+			return
+		}
+		out, err := exec.Command("go", "tool", "setup-envtest", "use", "-p", "path",
+			"--bin-dir", binDir, envtestKubernetesVersion).Output()
+		if err != nil {
+			envtestErrOut = fmt.Errorf("setup-envtest: %w", err)
+			return
+		}
+		envtestDir = strings.TrimSpace(string(out))
+	})
+	if envtestErrOut != nil {
+		t.Fatalf("getting the envtest control plane: %v", envtestErrOut)
+	}
+	return envtestDir
+}
+
 // startOperator starts envtest and runs the operator with the webhook arguments returned by
 // webhookArgs.
 func startOperator(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy,
 	webhookArgs func(*envtest.Environment) []string,
 ) (*cluster, *envtest.Environment) {
 	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is not set: run with go run mage.go test")
-	}
+	assets := envtestAssets(t)
 
 	deployDir := filepath.Join("..", "..", "..", "deploy")
 	env := &envtest.Environment{
+		BinaryAssetsDirectory: assets,
 		CRDDirectoryPaths:     []string{filepath.Join(deployDir, "crd")},
 		ErrorIfCRDPathMissing: true,
 		WebhookInstallOptions: envtest.WebhookInstallOptions{Paths: []string{filepath.Join(deployDir, "webhook.yaml")}},
