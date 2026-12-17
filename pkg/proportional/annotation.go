@@ -58,12 +58,10 @@ func RecordOriginalResources(pod *corev1.Pod) *OriginalResources {
 }
 
 // Encode serializes the original resources for storage in the annotation.
-func (o *OriginalResources) Encode() (string, error) {
-	data, err := json.Marshal(o)
-	if err != nil {
-		return "", fmt.Errorf("encoding original resources: %w", err)
-	}
-	return string(data), nil
+func (o *OriginalResources) Encode() string {
+	// Maps of strings to quantities always marshal.
+	data, _ := json.Marshal(o)
+	return string(data)
 }
 
 // DecodeOriginalResources parses an annotation value.
@@ -85,16 +83,11 @@ func OriginalResourcesOf(pod *corev1.Pod) (*OriginalResources, error) {
 }
 
 // SetOriginalResources writes the annotation onto the pod.
-func SetOriginalResources(pod *corev1.Pod, orig *OriginalResources) error {
-	value, err := orig.Encode()
-	if err != nil {
-		return err
-	}
+func SetOriginalResources(pod *corev1.Pod, orig *OriginalResources) {
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
-	pod.Annotations[AnnotationOriginalResources] = value
-	return nil
+	pod.Annotations[AnnotationOriginalResources] = orig.Encode()
 }
 
 // OriginalPod returns a copy of the pod with its original resources restored.

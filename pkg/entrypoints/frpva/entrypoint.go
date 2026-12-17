@@ -1,6 +1,7 @@
 package frpva
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -47,22 +48,40 @@ type CLIConfig struct {
 	Run RunCmd `cmd:"" default:"1" help:"Run the application (default)"`
 }
 
-// kongExit carries an exit code requested by kong (e.g. for --help or --version) out of the
-// parser so Entrypoint can return it instead of the process exiting.
-type kongExit struct {
-	code int
-}
-
 // nextFreePath returns the first of base.0, base.1, ... which does not exist yet, so repeated
 // profile dumps don't overwrite each other.
-func nextFreePath(base string) (string, bool) {
-	for idx := 0; idx <= 1000000; idx++ {
+func nextFreePath(base string) (string, error) {
+	for idx := 0; ; idx++ {
 		outputPath := fmt.Sprintf("%v.%v", base, idx)
-		if _, err := os.Stat(outputPath); errors.Is(err, os.ErrNotExist) {
-			return outputPath, true
+		_, err := os.Stat(outputPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return outputPath, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("finding a free profile output path: %w", err)
 		}
 	}
-	return "", false
+}
+
+// writeProfile writes the named runtime profile to the next free path after base.
+func writeProfile(logger *zap.Logger, name, base string, debug int) {
+	if base == "" {
+		logger.Warn("Profile requested but writing output disabled", zap.String("profile", name))
+		return
+	}
+	outputPath, err := nextFreePath(base)
+	if err != nil {
+		logger.Error("Could not write profile", zap.String("profile", name), zap.Error(err))
+		return
+	}
+	// Writing to memory can't fail: a failure can only come from writing the file.
+	var buf bytes.Buffer
+	_ = pprof.Lookup(name).WriteTo(&buf, debug)
+	if err := os.WriteFile(outputPath, buf.Bytes(), 0o600); err != nil {
+		logger.Error("Could not write profile", zap.String("profile", name), zap.Error(err))
+		return
+	}
+	logger.Info("Wrote profile", zap.String("profile", name), zap.String("filename", outputPath))
 }
 
 // Entrypoint is the real application entrypoint. This structure allows test packages to E2E-style tests invoking commmands
@@ -71,16 +90,6 @@ func nextFreePath(base string) (string, bool) {
 func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	stdOut := ctxstdio.StdOut(ctx)
 	stdErr := ctxstdio.StdErr(ctx)
-
-	defer func() {
-		if r := recover(); r != nil {
-			exit, ok := r.(kongExit)
-			if !ok {
-				panic(r)
-			}
-			exitCode = exit.code
-		}
-	}()
 
 	appCtx, appCancel := context.WithCancel(ctx)
 	defer appCancel()
@@ -98,21 +107,29 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	// a binding.
 	var cli CLIConfig
 
-	parser, err := kong.New(&cli,
+	// kong asks to exit after --help, --version or a command line error. The request is
+	// recorded and returned rather than exiting the process, so tests can run the entrypoint.
+	exited := false
+	parser := kong.Must(&cli,
 		kong.Name(Name),
 		kong.Description(version.Description),
 		kong.DefaultEnvars(strings.ReplaceAll(version.Name, "-", "_")),
 		kong.Writers(stdOut, stdErr),
-		kong.Exit(func(code int) { panic(kongExit{code: code}) }),
+		kong.Exit(func(code int) {
+			if !exited {
+				exited, exitCode = true, code
+			}
+		}),
 		kongutil.PathlibMapper(),
 		vars)
-	if err != nil {
-		_, _ = fmt.Fprintf(stdErr, "Failure while building command line parser: %v\n", err)
-		return 1
-	}
 
 	kongCtx, err := parser.Parse(args)
-	parser.FatalIfErrorf(err)
+	if err != nil && !exited {
+		parser.FatalIfErrorf(err)
+	}
+	if exited {
+		return exitCode
+	}
 
 	// Initialize logging as soon as possible
 	logConfig := zap.NewProductionConfig()
@@ -135,53 +152,11 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	defer func() { _ = logger.Sync() }()
 
 	collectMemoryProfile := func() {
-		if cli.MemProfileOutputPath == "" {
-			logger.Warn("Memory profile requested but writing output disabled")
-			return
-		}
-		outputPath, ok := nextFreePath(cli.MemProfileOutputPath)
-		if !ok {
-			logger.Error("Didn't find a usable file to write the dump to!")
-			return
-		}
-		logger.Info("Writing Memory Profile: Started", zap.String("filename", outputPath))
-		f, err := os.Create(outputPath)
-		if err != nil {
-			logger.Error("Could not create memory profile output", zap.String("filename", outputPath))
-			return
-		}
-		defer f.Close()
 		runtime.GC()
-		if err := pprof.Lookup("allocs").WriteTo(f, 0); err != nil {
-			logger.Error("Writing Memory Profile: Error", zap.Error(err))
-			return
-		}
-		logger.Info("Writing Memory Profile: Success", zap.String("filename", outputPath))
+		writeProfile(logger, "allocs", cli.MemProfileOutputPath, 0)
 	}
-
 	logGoRoutineProfile := func() {
-		if cli.GoRoutineOutputPath == "" {
-			logger.Warn("Go routine profile requested but writing output disabled")
-			return
-		}
-		outputPath, ok := nextFreePath(cli.GoRoutineOutputPath)
-		if !ok {
-			logger.Error("Didn't find a usable file to write the dump to!")
-			return
-		}
-		logger.Info("Writing Go Routine Stack Dump: Start", zap.String("filename", outputPath))
-		f, err := os.Create(outputPath)
-		if err != nil {
-			logger.Error("Could not create goroutines output", zap.String("filename", outputPath))
-			return
-		}
-		defer f.Close()
-
-		if err := pprof.Lookup("goroutine").WriteTo(f, 1); err != nil {
-			logger.Error("Writing Go Routine Stack Dump: Error", zap.Error(err))
-		} else {
-			logger.Info("Writing Go Routine Stack Dump: Success", zap.String("filename", outputPath))
-		}
+		writeProfile(logger, "goroutine", cli.GoRoutineOutputPath, 1)
 	}
 	// Install as the global logger
 	defer zap.ReplaceGlobals(logger)()
@@ -241,7 +216,7 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 			logger.Error("Could not create CPU profile output", zap.String("filename", cli.CpuProfileOutputPath), zap.Error(err))
 			return 1
 		}
-		defer f.Close() // error handling omitted for example
+		defer f.Close()
 		if err := pprof.StartCPUProfile(f); err != nil {
 			logger.Error("Could not start CPU profile", zap.Error(err))
 			return 1

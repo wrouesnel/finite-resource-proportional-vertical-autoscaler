@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -59,18 +60,18 @@ type RunCmd struct {
 	WebhookSecretName string `default:"frpva-webhook-cert"                    help:"Secret holding the self-managed webhook certificate"`
 	WebhookService    string `default:"frpva-webhook"                         help:"Service name of the webhook, for the self-managed certificate"`
 	WebhookConfigName string `default:"frpva"                                 help:"MutatingWebhookConfiguration to inject the self-managed CA into"`
+
+	// newManager builds the manager: ctrl.NewManager unless a test replaces it.
+	newManager func(*rest.Config, manager.Options) (manager.Manager, error)
 }
 
-// Scheme returns the scheme of all types the operator uses.
-func Scheme() (*runtime.Scheme, error) {
+// Scheme returns the scheme of all types the operator uses. Registering the types only fails
+// for a programming error, such as two types registered under one name, so it panics then.
+func Scheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		return nil, fmt.Errorf("building scheme: %w", err)
-	}
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		return nil, fmt.Errorf("building scheme: %w", err)
-	}
-	return scheme, nil
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(v1alpha1.AddToScheme(scheme))
+	return scheme
 }
 
 func (r *RunCmd) restConfig() (*rest.Config, error) {
@@ -105,12 +106,13 @@ func (r *RunCmd) Run(ctx context.Context, _ *EntrypointConfig) error {
 
 func (r *RunCmd) run(ctx context.Context, cfg *rest.Config) error {
 	l := logutil.FromCtx(ctx)
-	scheme, err := Scheme()
-	if err != nil {
-		return err
-	}
+	scheme := Scheme()
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+	newManager := r.newManager
+	if newManager == nil {
+		newManager = ctrl.NewManager
+	}
+	mgr, err := newManager(cfg, ctrl.Options{
 		Scheme:                  scheme,
 		Metrics:                 metricsserver.Options{BindAddress: r.MetricsBindAddress},
 		HealthProbeBindAddress:  r.HealthProbeBindAddress,

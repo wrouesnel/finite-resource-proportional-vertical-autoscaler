@@ -3,13 +3,9 @@ package frpva_test
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -39,62 +35,52 @@ const (
 type cluster struct {
 	t      *testing.T
 	client client.Client
+	// exited receives the operator's exit code, and exitCode holds it once received.
+	exited   chan int
+	exitCode *int
+}
+
+// waitForExit waits for the operator to exit and returns its exit code.
+func (c *cluster) waitForExit() int {
+	c.t.Helper()
+	if c.exitCode == nil {
+		select {
+		case code := <-c.exited:
+			c.exitCode = &code
+		case <-time.After(waitTimeout):
+			c.t.Fatal("operator did not exit")
+		}
+	}
+	return *c.exitCode
 }
 
 // startCluster starts envtest and runs the operator through its entrypoint, with the webhook using
-// the certificates envtest provides.
-func startCluster(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy) *cluster {
+// the certificates envtest provides, and extraArgs.
+func startCluster(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy, extraArgs ...string) *cluster {
 	t.Helper()
 	c, _ := startOperator(t, policy, func(env *envtest.Environment) []string {
-		return []string{
+		return append([]string{
 			"--webhook-cert-mode", "external",
 			"--webhook-cert-dir", env.WebhookInstallOptions.LocalServingCertDir,
 			"--webhook-port", strconv.Itoa(env.WebhookInstallOptions.LocalServingPort),
-		}
+		}, extraArgs...)
 	})
 	c.waitForWebhook()
 	return c
 }
 
-// envtestKubernetesVersion is the version of the kube-apiserver and etcd the integration tests run against.
-const envtestKubernetesVersion = "1.37.x"
-
-//nolint:gochecknoglobals // the control plane binaries are looked up once for all the tests
-var (
-	envtestOnce   sync.Once
-	envtestDir    string
-	envtestErrOut error
-)
-
-// envtestAssets returns the directory holding the envtest control plane binaries: KUBEBUILDER_ASSETS
-// if it is set, else setup-envtest's download into the build's tools directory. The tests which need
-// a control plane are skipped with -short, which doesn't download them.
+// envtestAssets returns the directory holding the envtest control plane binaries. The tests which
+// need a control plane are skipped with -short, which doesn't download them.
 func envtestAssets(t *testing.T) string {
 	t.Helper()
-	if assets := os.Getenv("KUBEBUILDER_ASSETS"); assets != "" {
-		return assets
-	}
-	if testing.Short() {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" && testing.Short() {
 		t.Skip("needs the envtest control plane, which -short doesn't download")
 	}
-	envtestOnce.Do(func() {
-		binDir, err := filepath.Abs(filepath.Join("..", "..", "..", ".bin", "envtest"))
-		if err != nil {
-			envtestErrOut = err
-			return
-		}
-		out, err := exec.Command("go", "tool", "setup-envtest", "use", "-p", "path",
-			"--bin-dir", binDir, envtestKubernetesVersion).Output()
-		if err != nil {
-			envtestErrOut = fmt.Errorf("setup-envtest: %w", err)
-			return
-		}
-		envtestDir = strings.TrimSpace(string(out))
-	})
-	if envtestErrOut != nil {
-		t.Fatalf("getting the envtest control plane: %v", envtestErrOut)
+	assets, err := frpva.EnvtestAssets()
+	if err != nil {
+		t.Fatalf("getting the envtest control plane: %v", err)
 	}
-	return envtestDir
+	return assets
 }
 
 // startOperator starts envtest and runs the operator with the webhook arguments returned by
@@ -105,7 +91,7 @@ func startOperator(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy,
 	t.Helper()
 	assets := envtestAssets(t)
 
-	deployDir := filepath.Join("..", "..", "..", "deploy")
+	deployDir := frpva.DeployDir
 	env := &envtest.Environment{
 		BinaryAssetsDirectory: assets,
 		CRDDirectoryPaths:     []string{filepath.Join(deployDir, "crd")},
@@ -118,15 +104,11 @@ func startOperator(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy,
 	}
 	t.Cleanup(func() { _ = env.Stop() })
 
-	scheme, err := frpva.Scheme()
+	k8s, err := client.New(cfg, client.Options{Scheme: frpva.Scheme()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	k8s, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := &cluster{t: t, client: k8s}
+	c := &cluster{t: t, client: k8s, exited: make(chan int, 1)}
 
 	for _, ns := range []string{operatorNamespace, "excluded-team", "opted-out"} {
 		c.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
@@ -158,7 +140,6 @@ func startOperator(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy,
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stdOut, stdErr := new(bytes.Buffer), new(bytes.Buffer)
-	exited := make(chan int)
 	args := []string{
 		"--config-file", configPath,
 		"--log-level", "debug",
@@ -171,17 +152,12 @@ func startOperator(t *testing.T, policy *v1alpha1.ProportionalResourcePolicy,
 	}
 	args = append(args, webhookArgs(env)...)
 	go func() {
-		exited <- frpva.Entrypoint(ctxstdio.Set(ctx, stdOut, stdErr, os.Stdin), args)
+		c.exited <- frpva.Entrypoint(ctxstdio.Set(ctx, stdOut, stdErr, os.Stdin), args)
 	}()
 	t.Cleanup(func() {
 		cancel()
-		select {
-		case code := <-exited:
-			if code != 0 {
-				t.Errorf("operator exited with %d:\n%s", code, stdErr.String())
-			}
-		case <-time.After(waitTimeout):
-			t.Error("operator did not exit")
+		if code := c.waitForExit(); code != 0 {
+			t.Errorf("operator exited with %d:\n%s", code, stdErr.String())
 		}
 	})
 	return c, env

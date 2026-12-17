@@ -82,16 +82,12 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	}
 
 	scaled := proportional.ScalePod(pod, orig, state.Plan.ScaleOptions(c.Weight(pod, orig), true))
-	if err := proportional.SetOriginalResources(scaled, orig); err != nil {
-		return admission.Errored(http.StatusInternalServerError, err)
-	}
+	proportional.SetOriginalResources(scaled, orig)
 	// Only patch the resources and annotation, not the namespace filled in above.
 	scaled.Namespace = submittedNamespace
 
-	raw, err := json.Marshal(scaled)
-	if err != nil {
-		return admission.Errored(http.StatusInternalServerError, err)
-	}
+	// A pod decoded from JSON always marshals back.
+	raw, _ := json.Marshal(scaled)
 	l.Debug("Scaled pod resources")
 	return admission.PatchResponseFromRaw(req.Object.Raw, raw)
 }

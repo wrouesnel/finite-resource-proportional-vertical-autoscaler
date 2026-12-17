@@ -45,9 +45,7 @@ func pod(namespace, name string, requests, limits corev1.ResourceList) *corev1.P
 // managed returns the pod as admitted: annotated with its original resources.
 func managed(t *testing.T, p *corev1.Pod) *corev1.Pod {
 	t.Helper()
-	if err := proportional.SetOriginalResources(p, proportional.RecordOriginalResources(p)); err != nil {
-		t.Fatal(err)
-	}
+	proportional.SetOriginalResources(p, proportional.RecordOriginalResources(p))
 	return p
 }
 

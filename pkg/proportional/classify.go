@@ -88,11 +88,6 @@ func (c *Classifier) NodeCounted(node *corev1.Node) bool {
 	return true
 }
 
-// Resources are the managed resource names.
-func (c *Classifier) Resources() []corev1.ResourceName {
-	return c.resources
-}
-
 // Units is an amount of each resource in base units (see ToUnits).
 type Units map[corev1.ResourceName]int64
 

@@ -248,9 +248,7 @@ func (r *Rebalancer) adopt(ctx context.Context, state *snapshot.Snapshot) (int, 
 			continue
 		}
 		updated := pod.DeepCopy()
-		if err := proportional.SetOriginalResources(updated, proportional.RecordOriginalResources(pod)); err != nil {
-			return adopted, err
-		}
+		proportional.SetOriginalResources(updated, proportional.RecordOriginalResources(pod))
 		if err := r.Client.Patch(ctx, updated, client.MergeFrom(pod)); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
